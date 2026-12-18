@@ -21,6 +21,12 @@ from . import utilities
 SESSION = requests.Session()
 
 
+DEFAULT_MAX_RETRIES: int = 5
+DEFAULT_RETRY_DELAY: float = 1.0
+DEFAULT_TIMEOUT: int = 10
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+
+
 class DownloadStatus(enum.Enum):
     """
     Enum for download status
@@ -160,7 +166,15 @@ class DownloadObject:
 
     """
 
-    def __init__(self, url: str, path: str, checksum_algo: Optional["hashlib._Hash"] = None) -> None:
+    def __init__(
+        self,
+        url: str,
+        path: str,
+        checksum_algo: Optional["hashlib._Hash"] = None,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        retry_delay: float = DEFAULT_RETRY_DELAY,
+        timeout: int = DEFAULT_TIMEOUT,
+    ) -> None:
         self.url:       str = url
         self.status:    str = DownloadStatus.INACTIVE
         self.error_msg: str = ""
@@ -177,10 +191,15 @@ class DownloadObject:
         self.download_complete: bool = False
         self.has_network:       bool = NetworkUtilities(self.url).verify_network_connection()
 
+        self.max_retries: int = max(0, max_retries)
+        self.retry_delay: float = max(0.0, retry_delay)
+        self.timeout:     int = timeout
+
         self.active_thread: threading.Thread = None
 
         self.checksum = None
         self._checksum_storage: Optional[hashlib._Hash] = checksum_algo
+        self._checksum_algo_name: Optional[str] = checksum_algo.name if checksum_algo else None
 
         if self.has_network:
             self._populate_file_size()
@@ -230,6 +249,7 @@ class DownloadObject:
 
         if verify_checksum:
             self._checksum_storage = hashlib.sha256()
+            self._checksum_algo_name = self._checksum_storage.name
 
         self.download(spawn_thread=False)
 
@@ -318,9 +338,36 @@ class DownloadObject:
         return True
 
 
+    def _is_retryable_exception(self, error: Exception) -> bool:
+        """
+        Determine whether a download exception is transient and safe to retry.
+        """
+        if isinstance(
+            error,
+            (
+                requests.exceptions.Timeout,
+                requests.exceptions.ConnectionError,
+                requests.exceptions.ChunkedEncodingError,
+                requests.exceptions.ContentDecodingError,
+            ),
+        ):
+            return True
+        if isinstance(error, requests.exceptions.HTTPError) and error.response is not None:
+            return error.response.status_code in RETRYABLE_STATUS_CODES
+        return False
+
+
+    def _reset_checksum(self) -> None:
+        """
+        Reset checksum state when a download restarts from byte 0.
+        """
+        if self._checksum_algo_name:
+            self._checksum_storage = hashlib.new(self._checksum_algo_name)
+
+
     def _download(self, display_progress: bool = False) -> None:
         """
-        Download the file
+        Download the file with automatic retry and HTTP Range resume support.
 
         Libraries should invoke download() instead of this method
 
@@ -329,6 +376,7 @@ class DownloadObject:
         """
 
         utilities.disable_sleep_while_running()
+        atexit.register(self.stop)
 
         try:
             if not self.has_network:
@@ -337,42 +385,83 @@ class DownloadObject:
             if self._prepare_working_directory(self.filepath) is False:
                 raise Exception(self.error_msg)
 
-            response = NetworkUtilities().get(self.url, stream=True, timeout=10)
+            attempt = 0
+            while True:
+                if self.should_stop:
+                    raise Exception("Download stopped")
 
-            with open(self.filepath, 'wb') as file:
-                atexit.register(self.stop)
-                for i, chunk in enumerate(response.iter_content(1024 * 1024 * 4)):
-                    if self.should_stop:
-                        raise Exception("Download stopped")
-                    if chunk:
-                        file.write(chunk)
-                        self.downloaded_file_size += len(chunk)
-                        if self._checksum_storage:
-                            self._update_checksum(chunk)
-                        if display_progress and i % 100:
-                            # Don't use logging here, as we'll be spamming the log file
-                            if self.total_file_size == 0.0:
-                                print(f"Downloaded {utilities.human_fmt(self.downloaded_file_size)} of {self.filename}")
-                            else:
-                                print(f"Downloaded {self.get_percent():.2f}% of {self.filename} ({utilities.human_fmt(self.get_speed())}/s) ({self.get_time_remaining():.2f} seconds remaining)")
-                self.download_complete = True
-                logging.info(f"Download complete: {self.filename}")
-                logging.info("Stats:")
-                logging.info(f"- Downloaded size: {utilities.human_fmt(self.downloaded_file_size)}")
-                logging.info(f"- Time elapsed: {(time.time() - self.start_time):.2f} seconds")
-                logging.info(f"- Speed: {utilities.human_fmt(self.downloaded_file_size / (time.time() - self.start_time))}/s")
-                logging.info(f"- Location: {self.filepath}")
-                if self._checksum_storage:
-                    self.checksum = self._checksum_storage.hexdigest()
-                    logging.info(f"Checksum: {self.checksum}")
+                headers = {}
+                resume_offset = int(self.downloaded_file_size)
+                if resume_offset > 0:
+                    headers["Range"] = f"bytes={resume_offset}-"
+                    logging.info(f"Resuming download of {self.filename} from byte {resume_offset} (attempt {attempt + 1}/{self.max_retries + 1})")
+
+                try:
+                    with SESSION.get(self.url, stream=True, timeout=self.timeout, headers=headers) as response:
+                        response.raise_for_status()
+
+                        if resume_offset > 0 and response.status_code == 206:
+                            file_mode = 'ab'
+                        else:
+                            if resume_offset > 0:
+                                logging.info(f"Server did not honor Range header (HTTP {response.status_code}); restarting {self.filename}")
+                                self.downloaded_file_size = 0.0
+                                self._reset_checksum()
+                            file_mode = 'wb'
+
+                        with open(self.filepath, file_mode) as file:
+                            for i, chunk in enumerate(response.iter_content(1024 * 1024 * 4)):
+                                if self.should_stop:
+                                    raise Exception("Download stopped")
+                                if chunk:
+                                    file.write(chunk)
+                                    self.downloaded_file_size += len(chunk)
+                                    if self._checksum_storage:
+                                        self._update_checksum(chunk)
+                                    if display_progress and i % 100:
+                                        # Don't use logging here, as we'll be spamming the log file
+                                        if self.total_file_size == 0.0:
+                                            print(f"Downloaded {utilities.human_fmt(self.downloaded_file_size)} of {self.filename}")
+                                        else:
+                                            print(f"Downloaded {self.get_percent():.2f}% of {self.filename} ({utilities.human_fmt(self.get_speed())}/s) ({self.get_time_remaining():.2f} seconds remaining)")
+
+                    if self.total_file_size > 0 and self.downloaded_file_size < self.total_file_size:
+                        raise requests.exceptions.ChunkedEncodingError(
+                            f"Incomplete download: received {int(self.downloaded_file_size)} of {int(self.total_file_size)} bytes"
+                        )
+
+                    self.download_complete = True
+                    self.status = DownloadStatus.COMPLETE
+                    elapsed = max(time.time() - self.start_time, 1e-6)
+                    logging.info(f"Download complete: {self.filename}")
+                    logging.info("Stats:")
+                    logging.info(f"- Downloaded size: {utilities.human_fmt(self.downloaded_file_size)}")
+                    logging.info(f"- Time elapsed: {elapsed:.2f} seconds")
+                    logging.info(f"- Speed: {utilities.human_fmt(self.downloaded_file_size / elapsed)}/s")
+                    logging.info(f"- Location: {self.filepath}")
+                    if self._checksum_storage:
+                        self.checksum = self._checksum_storage.hexdigest()
+                        logging.info(f"Checksum: {self.checksum}")
+                    break
+
+                except Exception as retry_err:
+                    if self.should_stop or not self._is_retryable_exception(retry_err) or attempt >= self.max_retries:
+                        raise
+                    attempt += 1
+                    wait_seconds = min(self.retry_delay * (2 ** (attempt - 1)), 30.0)
+                    logging.warning(
+                        f"Transient download error for {self.filename} ({retry_err}); "
+                        f"retrying in {wait_seconds:.1f}s (attempt {attempt}/{self.max_retries})"
+                    )
+                    if wait_seconds > 0:
+                        time.sleep(wait_seconds)
         except Exception as e:
             self.error = True
             self.error_msg = str(e)
             self.status = DownloadStatus.ERROR
             logging.error(f"Error downloading {self.url}: {self.error_msg}")
-
-        self.status = DownloadStatus.COMPLETE
-        utilities.enable_sleep_after_running()
+        finally:
+            utilities.enable_sleep_after_running()
 
 
     def get_percent(self) -> float:
@@ -396,7 +485,10 @@ class DownloadObject:
             float: The download speed in bytes per second
         """
 
-        return self.downloaded_file_size / (time.time() - self.start_time)
+        elapsed = time.time() - self.start_time
+        if elapsed <= 0:
+            return 0.0
+        return self.downloaded_file_size / elapsed
 
 
     def get_time_remaining(self) -> float:
